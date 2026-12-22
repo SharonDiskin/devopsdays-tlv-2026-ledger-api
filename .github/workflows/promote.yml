@@ -1,0 +1,110 @@
+name: Promote
+
+on:
+  push:
+    branches: [dev, staging]
+
+concurrency:
+  group: promote-${{ github.ref_name }}
+
+env:
+  JF_URL: ${{ vars.JF_URL }}
+  PROJECT_KEY: ${{ vars.PROJECT_KEY }}
+  IMAGE_NAME: ledger-api
+
+jobs:
+  built-before:
+    name: Built before?
+    runs-on: ubuntu-24.04
+    outputs:
+      built: ${{ steps.probe.outputs.built }}
+      tag: ${{ steps.probe.outputs.tag }}
+      build-number: ${{ steps.probe.outputs.build-number }}
+      tree: ${{ steps.probe.outputs.tree }}
+      image-path: ${{ steps.probe.outputs.image-path }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: jfrog/setup-jfrog-cli@v5
+        env:
+          JF_URL: ${{ vars.JF_URL }}
+          JF_ACCESS_TOKEN: ${{ secrets.JF_ACCESS_TOKEN }}
+        with:
+          disable-auto-build-publish: true
+          disable-auto-evidence-collection: true
+      - name: Ask the platform
+        id: probe
+        run: bash scripts/ci/identity.sh
+
+  verify:
+    name: Verify (policy gate)
+    needs: [built-before]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Fail closed when nothing was built
+        if: needs.built-before.outputs.built != 'true'
+        run: |
+          echo "No artifact for this content; refusing to promote" >&2
+          exit 1
+      - uses: actions/checkout@v5
+      - uses: jfrog/setup-jfrog-cli@v5
+        env:
+          JF_URL: ${{ vars.JF_URL }}
+          JF_ACCESS_TOKEN: ${{ secrets.JF_ACCESS_TOKEN }}
+        with:
+          disable-auto-build-publish: true
+          disable-auto-evidence-collection: true
+      - uses: open-policy-agent/setup-opa@v2
+        with:
+          version: latest
+      - name: Test the policy
+        run: opa test policy/ -v
+      - name: Evaluate the gate
+        env:
+          TREE: ${{ needs.built-before.outputs.tree }}
+          MANIFEST: ${{ needs.built-before.outputs.image-path }}
+        run: |
+          STAGE="${GITHUB_REF_NAME^^}"
+          bash scripts/gate/collect.sh "$MANIFEST" "$STAGE" reports/gate-input.json
+          bash scripts/gate/decide.sh reports/gate-input.json
+
+  promote:
+    name: Promote
+    needs: [built-before, verify]
+    runs-on: ubuntu-24.04
+    outputs:
+      stage: ${{ steps.promote.outputs.stage }}
+    steps:
+      - name: Fail closed when nothing was built
+        if: needs.built-before.outputs.built != 'true'
+        run: |
+          echo "No artifact for this content; refusing to rebuild" >&2
+          exit 1
+      - uses: actions/checkout@v5
+      - uses: jfrog/setup-jfrog-cli@v5
+        env:
+          JF_URL: ${{ vars.JF_URL }}
+          JF_ACCESS_TOKEN: ${{ secrets.JF_ACCESS_TOKEN }}
+        with:
+          disable-auto-build-publish: true
+          disable-auto-evidence-collection: true
+      - name: Promote
+        id: promote
+        env:
+          BUILD_NUMBER: ${{ needs.built-before.outputs.build-number }}
+        run: |
+          STAGE="${GITHUB_REF_NAME^^}"
+          bash scripts/promote/promote.sh "$STAGE" "1.0.${BUILD_NUMBER}" "$BUILD_NUMBER"
+          echo "stage=$STAGE" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    name: Deploy (mock)
+    needs: [built-before, promote]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Deploy
+        env:
+          JF_HOST: ${{ vars.JF_HOST }}
+          TAG: ${{ needs.built-before.outputs.tag }}
+        run: |
+          bash scripts/mock-cd.sh "${JF_HOST}/${PROJECT_KEY}-docker-${GITHUB_REF_NAME}-local/${IMAGE_NAME}:${TAG}" "${GITHUB_REF_NAME}"
