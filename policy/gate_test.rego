@@ -45,3 +45,11 @@ test_deny_unverified_scan if {
 	bad := {"kind": "security-scan", "verified": false, "predicate": {"critical": 0}}
 	not gate.allow with input as doc("STAGING", [identity, tests_ok, bad])
 }
+
+approval(role) := ev("release-approval", {"role": role, "tree": "t1"})
+
+test_allow_prod if gate.allow with input as doc("PROD", [identity, tests_ok, scan_ok, approval("Release Manager")])
+
+test_deny_prod_no_approval if not gate.allow with input as doc("PROD", [identity, tests_ok, scan_ok])
+
+test_deny_prod_wrong_role if not gate.allow with input as doc("PROD", [identity, tests_ok, scan_ok, approval("Developer")])
